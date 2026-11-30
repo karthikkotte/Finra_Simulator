@@ -62,6 +62,33 @@ public class TwoPartyMatchBookTest extends TestCase {
 				"1000000004", "20260102");
 		book.park(sell);
 		assertNull(book.takeContra(buy));
+		String why = book.explainUnmatched(buy);
+		assertTrue(why, why.contains("price differed"));
+		assertTrue(why, why.contains("mine=90"));
+		assertTrue(why, why.contains("other=89"));
+	}
+
+	public void testExplainUnmatchedWhenNoContraOpen() {
+		TwoPartyMatchBook book = new TwoPartyMatchBook();
+		TwoPartyMatchBook.OpenTrade sell = book.create(report("JPMS", '2', "JPMB", '1', "89", "100"), jpms, "SP",
+				"1000000005", "20260102");
+		String why = book.explainUnmatched(sell);
+		assertTrue(why, why.contains("no open contra"));
+		assertTrue(why, why.contains("JPMS/JPMB"));
+	}
+
+	public void testExplainUnmatchedQtyDiffers() {
+		TwoPartyMatchBook book = new TwoPartyMatchBook();
+		TwoPartyMatchBook.OpenTrade sell = book.create(report("JPMS", '2', "JPMB", '1', "89", "100"), jpms, "SP",
+				"1000000006", "20260102");
+		TwoPartyMatchBook.OpenTrade buy = book.create(report("JPMB", '1', "JPMS", '2', "89", "200"), jpmb, "SP",
+				"1000000007", "20260102");
+		book.park(sell);
+		assertNull(book.takeContra(buy));
+		String why = book.explainUnmatched(buy);
+		assertTrue(why, why.contains("qty differed"));
+		assertTrue(why, why.contains("mine=200"));
+		assertTrue(why, why.contains("other=100"));
 	}
 
 	public void testUnmatchedControlNumberUsesProductPrefix() {

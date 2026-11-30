@@ -34,6 +34,11 @@ public final class TwoPartyMatchBook {
 		public final String executingMpid;
 		public final String contraMpid;
 		public final char executingSide;
+		public final String security;
+		public final String qty;
+		public final String price;
+		public final String tradeDate;
+		public final String settlDate;
 		public final String economicsKey;
 		public final String tradeId;
 		public final String controlDate;
@@ -51,13 +56,19 @@ public final class TwoPartyMatchBook {
 		public volatile SessionID contraSessionID;
 
 		OpenTrade(SessionID sessionID, String product, String executingMpid, String contraMpid, char executingSide,
-				String economicsKey, String tradeId, String controlDate, String clientTradeReportId,
-				TradeCaptureReport inbound, List<String> aliases) {
+				String security, String qty, String price, String tradeDate, String settlDate, String economicsKey,
+				String tradeId, String controlDate, String clientTradeReportId, TradeCaptureReport inbound,
+				List<String> aliases) {
 			this.sessionID = sessionID;
 			this.product = product;
 			this.executingMpid = executingMpid;
 			this.contraMpid = contraMpid;
 			this.executingSide = executingSide;
+			this.security = security;
+			this.qty = qty;
+			this.price = price;
+			this.tradeDate = tradeDate;
+			this.settlDate = settlDate;
 			this.economicsKey = economicsKey;
 			this.tradeId = tradeId;
 			this.controlDate = controlDate;
@@ -138,7 +149,8 @@ public final class TwoPartyMatchBook {
 		if (settl == null) {
 			settl = "";
 		}
-		String economics = product + "|" + security.toUpperCase() + "|" + qty + "|" + px + "|" + tradeDate + "|" + settl
+		String securityKey = security.toUpperCase();
+		String economics = product + "|" + securityKey + "|" + qty + "|" + px + "|" + tradeDate + "|" + settl
 				+ "|" + pairKey(exec, contra);
 		String clientId = stringTag(inbound, 571);
 		List<String> aliases = new ArrayList<String>();
@@ -146,8 +158,8 @@ public final class TwoPartyMatchBook {
 		addAlias(aliases, clientId);
 		addAlias(aliases, stringTag(inbound, 572));
 		addAlias(aliases, stringTag(inbound, 1126));
-		return new OpenTrade(sessionID, product, exec, contra, execSide, economics, blankToNull(finraTradeId),
-				blankToNull(controlDate), blankToNull(clientId), inbound, aliases);
+		return new OpenTrade(sessionID, product, exec, contra, execSide, securityKey, qty, px, tradeDate, settl,
+				economics, blankToNull(finraTradeId), blankToNull(controlDate), blankToNull(clientId), inbound, aliases);
 	}
 
 	public synchronized OpenTrade findReferenced(TradeCaptureReport inbound) {
@@ -207,6 +219,94 @@ public final class TwoPartyMatchBook {
 			}
 		}
 		return null;
+	}
+
+	/**
+	 * Explains why {@link #takeContra(OpenTrade)} found nothing: no open contra for this MPID pair,
+	 * or the closest open trade(s) with field-level diffs (price, qty, security, etc.).
+	 */
+	public synchronized String explainUnmatched(OpenTrade mine) {
+		if (mine == null) {
+			return "trade is null";
+		}
+		List<OpenTrade> candidates = new ArrayList<OpenTrade>();
+		for (Deque<OpenTrade> deque : openByEconomics.values()) {
+			if (deque == null) {
+				continue;
+			}
+			for (OpenTrade other : deque) {
+				if (other == mine) {
+					continue;
+				}
+				if (!sameProduct(mine, other)) {
+					continue;
+				}
+				if (mine.executingMpid.equals(other.contraMpid) && mine.contraMpid.equals(other.executingMpid)) {
+					candidates.add(other);
+				}
+			}
+		}
+		if (candidates.isEmpty()) {
+			return "no open contra for MPID pair " + mine.executingMpid + "/" + mine.contraMpid
+					+ " (product " + mine.product + ")";
+		}
+		StringBuilder out = new StringBuilder();
+		int limit = Math.min(candidates.size(), 3);
+		for (int i = 0; i < limit; i++) {
+			OpenTrade other = candidates.get(i);
+			if (i > 0) {
+				out.append(" | ");
+			}
+			out.append("vs trade ").append(other.tradeId != null ? other.tradeId : "?");
+			out.append(" (").append(other.executingMpid).append(' ').append(other.executingSide).append("): ");
+			out.append(diffFields(mine, other));
+		}
+		if (candidates.size() > limit) {
+			out.append(" | ...and ").append(candidates.size() - limit).append(" more open contra(s)");
+		}
+		return out.toString();
+	}
+
+	private static boolean sameProduct(OpenTrade a, OpenTrade b) {
+		if (a.product == null || b.product == null) {
+			return a.product == b.product;
+		}
+		return a.product.equalsIgnoreCase(b.product);
+	}
+
+	private static String diffFields(OpenTrade mine, OpenTrade other) {
+		List<String> diffs = new ArrayList<String>();
+		addDiff(diffs, "security", mine.security, other.security);
+		addDiff(diffs, "qty", mine.qty, other.qty);
+		addDiff(diffs, "price", mine.price, other.price);
+		addDiff(diffs, "tradeDate", mine.tradeDate, other.tradeDate);
+		addDiff(diffs, "settlDate", blankToEmpty(mine.settlDate), blankToEmpty(other.settlDate));
+		if (mine.executingSide == other.executingSide) {
+			diffs.add("side same (both " + mine.executingSide + "; need opposite)");
+		}
+		if (diffs.isEmpty()) {
+			return "economics match but not taken (check side/MPID swap)";
+		}
+		StringBuilder sb = new StringBuilder();
+		for (int i = 0; i < diffs.size(); i++) {
+			if (i > 0) {
+				sb.append("; ");
+			}
+			sb.append(diffs.get(i));
+		}
+		return sb.toString();
+	}
+
+	private static void addDiff(List<String> diffs, String label, String mine, String other) {
+		String a = mine != null ? mine : "";
+		String b = other != null ? other : "";
+		if (!a.equals(b)) {
+			diffs.add(label + " differed (mine=" + a + " other=" + b + ")");
+		}
+	}
+
+	private static String blankToEmpty(String v) {
+		return v == null ? "" : v;
 	}
 
 	public synchronized void rememberPair(OpenTrade left, OpenTrade right, String matchId) {

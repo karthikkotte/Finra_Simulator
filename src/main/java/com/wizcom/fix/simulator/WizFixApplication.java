@@ -2189,9 +2189,10 @@ public class WizFixApplication extends MessageCracker implements quickfix.Applic
 		}
 		TwoPartyMatchBook.OpenTrade other = twoPartyMatchBook.takeContra(mine);
 		if (other == null) {
+			String why = twoPartyMatchBook.explainUnmatched(mine);
 			twoPartyMatchBook.park(mine);
-			log.info("Two-party match: parked {} trade {} ({} side {} vs {}). Waiting for the other gateway.",
-					product, mine.tradeId, mine.executingMpid, mine.executingSide, mine.contraMpid);
+			log.info("Two-party match: parked {} trade {} ({} side {} vs {}). Unmatched reason: {}. Waiting for the other gateway.",
+					product, mine.tradeId, mine.executingMpid, mine.executingSide, mine.contraMpid, why);
 			return;
 		}
 		String matchId = twoPartyMatchBook.allocateMatchId(product, true);

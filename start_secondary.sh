@@ -1,4 +1,8 @@
 #!/bin/bash
+# Start TRACE FIX SIMULATOR (SECONDARY) from this script's directory.
+# Works when run on 192.168.1.14 after login:
+#   cd /home/wizcom/Documents/Python_programs/jpm/fix_Simulator && ./start_secondary.sh
+
 echo "#####################################################################"
 echo
 echo "This script is used to start  TRACE FIX SIMULATOR (SECONDARY)"
@@ -15,12 +19,83 @@ echo "****************************************"
 echo " Starting TRACE FIX SIMULATOR.........."
 echo "****************************************"
 
-cd /home/wizcom/apps/jpm/Trace/trace_UAT/fix_simulator
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "$SCRIPT_DIR"
 pwd
+
+# Prefer the server JDK used in UAT; fall back to JAVA_HOME / PATH java.
+if [ -x /opt/softwares/java/jdk-17.0.15/bin/java ]; then
+  export JAVA_HOME=/opt/softwares/java/jdk-17.0.15
+elif [ -z "${JAVA_HOME:-}" ] || [ ! -x "${JAVA_HOME}/bin/java" ]; then
+  JAVA_BIN="$(command -v java 2>/dev/null || true)"
+  if [ -n "$JAVA_BIN" ]; then
+    export JAVA_HOME="$(cd "$(dirname "$JAVA_BIN")/.." && pwd)"
+  fi
+fi
+export PATH="${JAVA_HOME:+$JAVA_HOME/bin:}$PATH"
+JAVA_BIN="${JAVA_HOME:+$JAVA_HOME/bin/}java"
 
 APP_NAME="WizFixSim_Praditha_secondary"
 CONFIG="quickfixj-server-secondary.cfg"
+JAR="fix-simulator.jar"
 GRACE_SECS=25
+REQUIRED_PORTS="45010 45011 45012 45013 45014 45015"
+
+fail() {
+  echo "ERROR: $*" >&2
+  exit 1
+}
+
+if ! command -v "$JAVA_BIN" >/dev/null 2>&1 && [ ! -x "$JAVA_BIN" ]; then
+  fail "Java not found. Expected /opt/softwares/java/jdk-17.0.15/bin/java or JAVA_HOME."
+fi
+echo "Using Java: $("$JAVA_BIN" -version 2>&1 | head -1)"
+
+# Keep root config in sync with the source-of-truth secondary cfg when present.
+SRC_CFG="src/main/resources/com/wizcom/fix/simulator/quickfixj-server-secondary.cfg"
+if [ -f "$SRC_CFG" ]; then
+  cp -f "$SRC_CFG" "./$CONFIG"
+fi
+
+[ -f "./$CONFIG" ] || fail "Missing $CONFIG in $SCRIPT_DIR"
+[ -f "./$JAR" ] || fail "Missing $JAR in $SCRIPT_DIR (fat jar with dependencies required)"
+[ -f "./FIX44.xml" ] || fail "Missing FIX44.xml in $SCRIPT_DIR (DataDictionary)"
+
+mkdir -p logs-secondary data-secondary
+
+# Soft reminder if ephemeral port reservation is missing (k3s/ephemeral steal of 45014).
+if [ -r /proc/sys/net/ipv4/ip_local_reserved_ports ]; then
+  RESERVED="$(cat /proc/sys/net/ipv4/ip_local_reserved_ports 2>/dev/null || true)"
+  case " $RESERVED " in
+    *"45010"*|*"45014"*) ;;
+    *)
+      echo "WARNING: ports 45010-45015 are not in ip_local_reserved_ports (current: '${RESERVED:-empty}')."
+      echo "         If start fails with 'Address already in use', reserve them as root:"
+      echo "         sudo sysctl -w net.ipv4.ip_local_reserved_ports=45010-45015"
+      ;;
+  esac
+fi
+
+# Fail fast if any required accept port cannot be bound.
+python3 - "$REQUIRED_PORTS" <<'PY' || fail "One or more secondary ports are busy (see above)."
+import socket, sys
+ports = [int(p) for p in sys.argv[1].split()]
+busy = []
+for p in ports:
+    s = socket.socket()
+    try:
+        s.bind(("0.0.0.0", p))
+    except OSError:
+        busy.append(str(p))
+    finally:
+        s.close()
+if busy:
+    print("BUSY ports: " + ", ".join(busy), flush=True)
+    sys.exit(1)
+print("Ports free: " + ", ".join(str(p) for p in ports), flush=True)
+PY
 
 # ---------------------------------------------------------------------------
 # GRACEFUL STOP FIRST (SIGTERM, not kill -9). SIGTERM runs the JVM shutdown hook
@@ -55,8 +130,36 @@ else
   echo "No existing SECONDARY process found."
 fi
 
-java -Dname=${APP_NAME} -Dquickfixj.config=file:./${CONFIG} -jar fix-simulator.jar ${CONFIG} &
+nohup "$JAVA_BIN" -Dname=${APP_NAME} -Dquickfixj.config=file:./${CONFIG} -jar "./${JAR}" "${CONFIG}" \
+  > logs-secondary/startup.out 2>&1 &
 
-MyPID=$!                        # You sign it's PID
+MyPID=$!
 echo
-echo " PID is [ $MyPID ]"                     # You print to terminal
+echo " PID is [ $MyPID ]"
+echo " Log: $SCRIPT_DIR/logs-secondary/startup.out"
+
+# Verify the JVM stayed up and accept ports opened.
+sleep 5
+if ! ps -p "$MyPID" >/dev/null 2>&1; then
+  echo "ERROR: SECONDARY exited during startup. Last log lines:" >&2
+  tail -40 logs-secondary/startup.out >&2 || true
+  exit 1
+fi
+
+python3 - "$REQUIRED_PORTS" <<'PY' || true
+import socket, sys
+ports = [int(p) for p in sys.argv[1].split()]
+ok = True
+for p in ports:
+    s = socket.socket(); s.settimeout(1)
+    listening = s.connect_ex(("127.0.0.1", p)) == 0
+    s.close()
+    print(f"  port {p}: {'LISTENING' if listening else 'NOT LISTENING'}", flush=True)
+    ok = ok and listening
+sys.exit(0 if ok else 1)
+PY
+if [ $? -ne 0 ]; then
+  echo "WARNING: process is up but not all ports 45010-45015 are listening yet; check logs-secondary/startup.out"
+else
+  echo "SECONDARY started OK (listening on 45010-45015)."
+fi

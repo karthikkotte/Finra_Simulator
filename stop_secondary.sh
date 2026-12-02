@@ -4,11 +4,12 @@
 # in-flight MsgSeqNum persistence, clean JDBC pool close. Use this instead of
 # 'kill -9' so sequence numbers are always persisted correctly for the next start.
 #
-# Usage:
+# Usage (from app dir on 192.168.1.14):
 #   ./stop_secondary.sh          # graceful (recommended)
 #   ./stop_secondary.sh --crash  # simulate an abrupt crash (kill -9, no shutdown hook)
 
-cd /home/wizcom/apps/jpm/Trace/trace_UAT/fix_simulator
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "$SCRIPT_DIR"
 
 APP_NAME="WizFixSim_Praditha_secondary"
 GRACE_SECS=25

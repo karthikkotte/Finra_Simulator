@@ -147,6 +147,90 @@ public class TwoPartyMatchBookTest extends TestCase {
 		assertEquals(2, buy.counterparties.size());
 	}
 
+	/**
+	 * Many-to-One (Testcase style): two JPMS 5000 then one JPMB 10000, unique CUSIP.
+	 * JPMB consumes both parked JPMS legs in one compare loop.
+	 */
+	public void testManyToOne_TwoJpms5000_ThenOneJpmb10000_UniqueCusip() {
+		TwoPartyMatchBook book = new TwoPartyMatchBook();
+		String cusip = "N21JPMS500A";
+		TwoPartyMatchBook.OpenTrade jpms1 = book.create(
+				report("JPMS", '2', "JPMB", '1', "110", "5000", cusip), jpms, "SP", "1000000401", "20260102");
+		TwoPartyMatchBook.OpenTrade jpms2 = book.create(
+				report("JPMS", '2', "JPMB", '1', "110", "5000", cusip), jpms, "SP", "1000000402", "20260102");
+		TwoPartyMatchBook.OpenTrade large = book.create(
+				report("JPMB", '1', "JPMS", '2', "110", "10000", cusip), jpmb, "SP", "1000000403", "20260102");
+
+		book.park(jpms1);
+		book.park(jpms2);
+
+		int fills = 0;
+		while (large.hasRemaining()) {
+			TwoPartyMatchBook.ContraTake t = book.takeContra(large);
+			assertNotNull("JPMB should fill against parked JPMS #" + (fills + 1), t);
+			assertEquals(0, new BigDecimal("5000").compareTo(t.fillQty));
+			assertTrue(t.other == jpms1 || t.other == jpms2);
+			book.rememberFill(large, t.other, book.allocateMatchId("SP", true), t.fillQty);
+			fills++;
+		}
+		assertEquals(2, fills);
+		assertTrue(large.matched);
+		assertFalse(jpms1.hasRemaining());
+		assertFalse(jpms2.hasRemaining());
+		assertTrue(jpms1.matched);
+		assertTrue(jpms2.matched);
+		assertEquals(2, large.counterparties.size());
+	}
+
+	/**
+	 * Many-to-One reverse arrival: JPMB 10000 parks first; each JPMS 5000 takes residual.
+	 * Unique CUSIP keeps the bucket isolated from other scenarios.
+	 */
+	public void testManyToOne_OneJpmb10000_ThenTwoJpms5000_UniqueCusip() {
+		TwoPartyMatchBook book = new TwoPartyMatchBook();
+		String cusip = "N21JPMB1000B";
+		TwoPartyMatchBook.OpenTrade large = book.create(
+				report("JPMB", '1', "JPMS", '2', "110", "10000", cusip), jpmb, "SP", "1000000410", "20260102");
+		TwoPartyMatchBook.OpenTrade jpms1 = book.create(
+				report("JPMS", '2', "JPMB", '1', "110", "5000", cusip), jpms, "SP", "1000000411", "20260102");
+		TwoPartyMatchBook.OpenTrade jpms2 = book.create(
+				report("JPMS", '2', "JPMB", '1', "110", "5000", cusip), jpms, "SP", "1000000412", "20260102");
+
+		book.park(large);
+
+		TwoPartyMatchBook.ContraTake t1 = book.takeContra(jpms1);
+		assertNotNull(t1);
+		assertSame(large, t1.other);
+		assertEquals(0, new BigDecimal("5000").compareTo(t1.fillQty));
+		book.rememberFill(jpms1, large, book.allocateMatchId("SP", true), t1.fillQty);
+		assertFalse(jpms1.hasRemaining());
+		assertTrue(large.hasRemaining());
+		assertEquals(0, new BigDecimal("5000").compareTo(large.remainingQty));
+
+		book.park(large);
+		TwoPartyMatchBook.ContraTake t2 = book.takeContra(jpms2);
+		assertNotNull(t2);
+		assertSame(large, t2.other);
+		book.rememberFill(jpms2, large, book.allocateMatchId("SP", true), t2.fillQty);
+		assertFalse(jpms2.hasRemaining());
+		assertFalse(large.hasRemaining());
+		assertTrue(large.matched);
+		assertEquals(2, large.counterparties.size());
+	}
+
+	/** Different CUSIP must not residual-match even when qty/price/MPID align. */
+	public void testUniqueCusipKeepsBucketsSeparate() {
+		TwoPartyMatchBook book = new TwoPartyMatchBook();
+		TwoPartyMatchBook.OpenTrade sell = book.create(
+				report("JPMS", '2', "JPMB", '1', "110", "5000", "CUSIPAAAA1"), jpms, "SP", "1000000421", "20260102");
+		TwoPartyMatchBook.OpenTrade buy = book.create(
+				report("JPMB", '1', "JPMS", '2', "110", "5000", "CUSIPBBBB2"), jpmb, "SP", "1000000422", "20260102");
+		book.park(sell);
+		assertNull(book.takeContra(buy));
+		String why = book.explainUnmatched(buy);
+		assertTrue(why, why.contains("security differed") || why.contains("no open contra"));
+	}
+
 	/** Qty differs but price matches: partial residual fill (not a hard miss). */
 	public void testQtyDiffPartialFillThenResidualOpen() {
 		TwoPartyMatchBook book = new TwoPartyMatchBook();
@@ -211,9 +295,14 @@ public class TwoPartyMatchBookTest extends TestCase {
 
 	private static TradeCaptureReport report(String exec, char execSide, String contra, char contraSide, String px,
 			String qty) {
+		return report(exec, execSide, contra, contraSide, px, qty, "01F0504A1");
+	}
+
+	private static TradeCaptureReport report(String exec, char execSide, String contra, char contraSide, String px,
+			String qty, String securityId) {
 		TradeCaptureReport msg = new TradeCaptureReport();
 		msg.set(new TradeReportID("CLIENT-1"));
-		msg.set(new SecurityID("01F0504A1"));
+		msg.set(new SecurityID(securityId));
 		msg.set(new LastQty(Double.parseDouble(qty)));
 		msg.set(new LastPx(Double.parseDouble(px)));
 		msg.set(new TradeDate("20260102"));

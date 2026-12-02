@@ -18,10 +18,12 @@ import quickfix.fix44.TradeCaptureReport;
 /**
  * Open dealer reports for the secondary simulator (JPMS gateway and JPMB gateway).
  * <p>
- * Matching is opposite-side, same security/price/trade date/settl/MPID pair.
+ * Matching is opposite-side, same security (CUSIP)/price/trade date/settl/MPID pair.
  * Quantity may differ: one large report can fill against many smaller opposite reports
- * (One-to-Many) and many smaller reports can fill one large opposite (Many-to-One),
- * using residual quantity until each side is fully consumed.
+ * (One-to-Many, e.g. JPMS 10000 vs JPMB 5000+5000) and many smaller reports can fill
+ * one large opposite (Many-to-One, e.g. JPMS 5000+5000 vs JPMB 10000), using residual
+ * quantity until each side is fully consumed. Use a unique CUSIP per scenario so open
+ * leftovers from other tests do not share the economics bucket.
  */
 public final class TwoPartyMatchBook {
 

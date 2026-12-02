@@ -2147,8 +2147,9 @@ public class WizFixApplication extends MessageCracker implements quickfix.Applic
 	}
 
 	/**
-	 * Secondary only. A dealer entry stays open until the other gateway sends the opposite side
-	 * (JPMS contra JPMB, or JPMB contra JPMS). One Match Status then goes to both sessions.
+	 * Secondary only. A dealer entry stays open until opposite-side quantity is available
+	 * (JPMS contra JPMB, or JPMB contra JPMS). Supports exact 1:1 plus residual One-to-Many /
+	 * Many-to-One: each fill slice gets SPMA/CAMA/TSMA (573=0) on both legs.
 	 */
 	private void handleTwoPartyMatch(TradeCaptureReport inbound, SessionID sessionID, String productPrefix,
 			TradeCaptureReport ackMsg, MatchStatusEvent event) throws InterruptedException {
@@ -2187,21 +2188,37 @@ public class WizFixApplication extends MessageCracker implements quickfix.Applic
 		if (!correction) {
 			sendAllegeToContra(mine);
 		}
-		TwoPartyMatchBook.OpenTrade other = twoPartyMatchBook.takeContra(mine);
-		if (other == null) {
-			String why = twoPartyMatchBook.explainUnmatched(mine);
+		int fillCount = 0;
+		while (mine.hasRemaining()) {
+			TwoPartyMatchBook.ContraTake take = twoPartyMatchBook.takeContra(mine);
+			if (take == null) {
+				break;
+			}
+			TwoPartyMatchBook.OpenTrade other = take.other;
+			java.math.BigDecimal fillQty = take.fillQty;
+			String matchId = twoPartyMatchBook.allocateMatchId(product, true);
+			sendMatchToBoth(mine, other, matchId, true, sessionID);
+			twoPartyMatchBook.rememberFill(mine, other, matchId, fillQty);
+			fillCount++;
+			log.info("Two-party match: {} 573=0 22028={} fillQty={} sent to {} and {} (mineRemaining={}, otherRemaining={}).",
+					product, matchId, fillQty.toPlainString(), mine.sessionID, other.sessionID,
+					mine.remainingQty.toPlainString(), other.remainingQty.toPlainString());
+		}
+		if (mine.hasRemaining()) {
+			String why = fillCount == 0 ? twoPartyMatchBook.explainUnmatched(mine)
+					: ("partial fill; remainingQty=" + mine.remainingQty.toPlainString() + " waiting for more contra");
 			twoPartyMatchBook.park(mine);
 			log.info("Two-party match: parked {} trade {} ({} side {} vs {}). Unmatched reason: {}. Waiting for the other gateway.",
 					product, mine.tradeId, mine.executingMpid, mine.executingSide, mine.contraMpid, why);
-			return;
+		} else if (fillCount > 0) {
+			log.info("Two-party match: {} trade {} fully matched across {} fill(s).", product, mine.tradeId, fillCount);
 		}
-		String matchId = twoPartyMatchBook.allocateMatchId(product, true);
-		sendMatchToBoth(mine, other, matchId, true, sessionID);
-		twoPartyMatchBook.rememberPair(mine, other, matchId);
-		log.info("Two-party match: {} 573=0 22028={} sent to {} and {}.", product, matchId, mine.sessionID, other.sessionID);
 	}
 
-	/** Drops the referenced report. A previously matched counterparty is unmatched on both sessions and left open. */
+	/**
+	 * Drops the referenced report. Every fill counterparty is unmatched (573=1) and residual qty
+	 * is restored so One-to-Many / Many-to-One legs reopen correctly.
+	 */
 	private void releasePriorTrade(TradeCaptureReport inbound, SessionID sessionID, String product)
 			throws InterruptedException {
 		TwoPartyMatchBook.OpenTrade prior = twoPartyMatchBook.findReferenced(inbound);
@@ -2209,19 +2226,28 @@ public class WizFixApplication extends MessageCracker implements quickfix.Applic
 			log.debug("Two-party match: no open or matched trade for this cancel, reversal, or correction.");
 			return;
 		}
-		TwoPartyMatchBook.OpenTrade other = prior.counterparty;
-		boolean wasMatched = prior.matched && other != null;
-		twoPartyMatchBook.forget(prior);
-		if (other != null) {
-			twoPartyMatchBook.forget(other);
+		java.util.List<TwoPartyMatchBook.OpenTrade> cps = new java.util.ArrayList<TwoPartyMatchBook.OpenTrade>(prior.counterparties);
+		if (cps.isEmpty() && prior.counterparty != null) {
+			cps.add(prior.counterparty);
 		}
-		if (wasMatched) {
+		boolean hadFills = !cps.isEmpty();
+		twoPartyMatchBook.forget(prior);
+		for (TwoPartyMatchBook.OpenTrade other : cps) {
+			twoPartyMatchBook.restoreFillQty(other, prior);
+			twoPartyMatchBook.forget(other);
 			String unmatchId = twoPartyMatchBook.allocateMatchId(product, false);
 			sendMatchToBoth(prior, other, unmatchId, false, sessionID);
 			log.info("Two-party match: {} 573=1 22028={} sent to {} and {}.", product, unmatchId, prior.sessionID,
 					other.sessionID);
+			if (other.remainingQty.signum() <= 0 && other.originalQty.signum() > 0 && other.fills.isEmpty()) {
+				other.remainingQty = other.originalQty;
+			}
 			twoPartyMatchBook.park(other);
-			log.info("Two-party match: {} trade {} is open again after the other side unmatched.", product, other.tradeId);
+			log.info("Two-party match: {} trade {} is open again after the other side unmatched (remaining={}).",
+					product, other.tradeId, other.remainingQty.toPlainString());
+		}
+		if (!hadFills) {
+			log.debug("Two-party match: released open unmatched trade {} with no counterparties.", prior.tradeId);
 		}
 	}
 

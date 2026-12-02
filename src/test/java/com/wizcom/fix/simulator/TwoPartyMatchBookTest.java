@@ -1,5 +1,7 @@
 package com.wizcom.fix.simulator;
 
+import java.math.BigDecimal;
+
 import junit.framework.TestCase;
 import quickfix.SessionID;
 import quickfix.field.LastPx;
@@ -14,7 +16,7 @@ import quickfix.field.TradeReportID;
 import quickfix.fix44.TradeCaptureReport;
 
 /**
- * JPMS (GW-1) contra JPMB, and JPMB (GW-2) contra JPMS, compare into one match.
+ * JPMS (GW-1) contra JPMB, and JPMB (GW-2) contra JPMS — 1:1 plus residual 1:N / N:1.
  */
 public class TwoPartyMatchBookTest extends TestCase {
 
@@ -31,17 +33,21 @@ public class TwoPartyMatchBookTest extends TestCase {
 		assertNotNull(sell);
 		assertNotNull(buy);
 		book.park(sell);
-		TwoPartyMatchBook.OpenTrade contra = book.takeContra(buy);
-		assertSame(sell, contra);
+		TwoPartyMatchBook.ContraTake take = book.takeContra(buy);
+		assertNotNull(take);
+		assertSame(sell, take.other);
+		assertEquals(0, new BigDecimal("6000").compareTo(take.fillQty));
 		String matchId = book.allocateMatchId("SP", true);
 		String otherId = book.allocateMatchId("SP", true);
 		assertFalse(matchId.equals(otherId));
 		assertTrue(matchId.startsWith("1"));
 		assertEquals(10, matchId.length());
-		book.rememberPair(buy, contra, matchId);
+		book.rememberFill(buy, take.other, matchId, take.fillQty);
 		assertSame(sell, book.findReferenced(reportRef("1000000081")));
 		assertEquals(matchId, sell.matchTradeId);
 		assertEquals(matchId, buy.matchTradeId);
+		assertFalse(sell.hasRemaining());
+		assertFalse(buy.hasRemaining());
 	}
 
 	public void testSameSideDoesNotMatch() {
@@ -77,18 +83,88 @@ public class TwoPartyMatchBookTest extends TestCase {
 		assertTrue(why, why.contains("JPMS/JPMB"));
 	}
 
-	public void testExplainUnmatchedQtyDiffers() {
+	/** One-to-Many: large sell 10000 fills against two buys 5000+5000 (Testcase-1). */
+	public void testOneToManyLargeSellFillsTwoSmallBuys() {
+		TwoPartyMatchBook book = new TwoPartyMatchBook();
+		TwoPartyMatchBook.OpenTrade sell = book.create(report("JPMS", '2', "JPMB", '1', "110", "10000"), jpms, "SP",
+				"1000000101", "20260102");
+		TwoPartyMatchBook.OpenTrade buy1 = book.create(report("JPMB", '1', "JPMS", '2', "110", "5000"), jpmb, "SP",
+				"1000000102", "20260102");
+		TwoPartyMatchBook.OpenTrade buy2 = book.create(report("JPMB", '1', "JPMS", '2', "110", "5000"), jpmb, "SP",
+				"1000000103", "20260102");
+
+		book.park(sell);
+
+		TwoPartyMatchBook.ContraTake t1 = book.takeContra(buy1);
+		assertNotNull(t1);
+		assertSame(sell, t1.other);
+		assertEquals(0, new BigDecimal("5000").compareTo(t1.fillQty));
+		book.rememberFill(buy1, sell, book.allocateMatchId("SP", true), t1.fillQty);
+		assertFalse(buy1.hasRemaining());
+		assertTrue(buy1.matched);
+		assertTrue(sell.hasRemaining());
+		assertEquals(0, new BigDecimal("5000").compareTo(sell.remainingQty));
+		assertFalse(sell.matched);
+
+		book.park(sell); // residual still open
+		TwoPartyMatchBook.ContraTake t2 = book.takeContra(buy2);
+		assertNotNull(t2);
+		assertSame(sell, t2.other);
+		assertEquals(0, new BigDecimal("5000").compareTo(t2.fillQty));
+		book.rememberFill(buy2, sell, book.allocateMatchId("SP", true), t2.fillQty);
+		assertFalse(buy2.hasRemaining());
+		assertFalse(sell.hasRemaining());
+		assertTrue(sell.matched);
+		assertEquals(2, sell.counterparties.size());
+		assertTrue(sell.counterparties.contains(buy1));
+		assertTrue(sell.counterparties.contains(buy2));
+	}
+
+	/** Many-to-One: two small sells 5000+5000 fill one large buy 10000. */
+	public void testManyToOneTwoSmallSellsFillLargeBuy() {
+		TwoPartyMatchBook book = new TwoPartyMatchBook();
+		TwoPartyMatchBook.OpenTrade sell1 = book.create(report("JPMS", '2', "JPMB", '1', "110", "5000"), jpms, "SP",
+				"1000000201", "20260102");
+		TwoPartyMatchBook.OpenTrade sell2 = book.create(report("JPMS", '2', "JPMB", '1', "110", "5000"), jpms, "SP",
+				"1000000202", "20260102");
+		TwoPartyMatchBook.OpenTrade buy = book.create(report("JPMB", '1', "JPMS", '2', "110", "10000"), jpmb, "SP",
+				"1000000203", "20260102");
+
+		book.park(sell1);
+		book.park(sell2);
+
+		int fills = 0;
+		while (buy.hasRemaining()) {
+			TwoPartyMatchBook.ContraTake t = book.takeContra(buy);
+			assertNotNull("expected fill " + (fills + 1), t);
+			book.rememberFill(buy, t.other, book.allocateMatchId("SP", true), t.fillQty);
+			fills++;
+		}
+		assertEquals(2, fills);
+		assertTrue(buy.matched);
+		assertFalse(sell1.hasRemaining());
+		assertFalse(sell2.hasRemaining());
+		assertEquals(2, buy.counterparties.size());
+	}
+
+	/** Qty differs but price matches: partial residual fill (not a hard miss). */
+	public void testQtyDiffPartialFillThenResidualOpen() {
 		TwoPartyMatchBook book = new TwoPartyMatchBook();
 		TwoPartyMatchBook.OpenTrade sell = book.create(report("JPMS", '2', "JPMB", '1', "89", "100"), jpms, "SP",
 				"1000000006", "20260102");
 		TwoPartyMatchBook.OpenTrade buy = book.create(report("JPMB", '1', "JPMS", '2', "89", "200"), jpmb, "SP",
 				"1000000007", "20260102");
 		book.park(sell);
-		assertNull(book.takeContra(buy));
+		TwoPartyMatchBook.ContraTake take = book.takeContra(buy);
+		assertNotNull(take);
+		assertEquals(0, new BigDecimal("100").compareTo(take.fillQty));
+		book.rememberFill(buy, take.other, book.allocateMatchId("SP", true), take.fillQty);
+		assertFalse(sell.hasRemaining());
+		assertTrue(buy.hasRemaining());
+		assertEquals(0, new BigDecimal("100").compareTo(buy.remainingQty));
+		book.park(buy);
 		String why = book.explainUnmatched(buy);
-		assertTrue(why, why.contains("qty differed"));
-		assertTrue(why, why.contains("mine=200"));
-		assertTrue(why, why.contains("other=100"));
+		assertTrue(why, why.contains("residual open") || why.contains("no open contra"));
 	}
 
 	public void testUnmatchedControlNumberUsesProductPrefix() {
@@ -111,9 +187,26 @@ public class TwoPartyMatchBookTest extends TestCase {
 		assertSame(buy, found.counterparty);
 		book.forget(sell);
 		book.forget(buy);
+		buy.remainingQty = buy.originalQty;
 		book.park(buy);
 		assertNull(book.findReferenced(reportRef("1000000081")));
 		assertSame(buy, book.findReferenced(reportRef("1000000082")));
+	}
+
+	public void testRestoreFillQtyReopensLargeAfterSmallCancel() {
+		TwoPartyMatchBook book = new TwoPartyMatchBook();
+		TwoPartyMatchBook.OpenTrade sell = book.create(report("JPMS", '2', "JPMB", '1', "110", "10000"), jpms, "SP",
+				"1000000301", "20260102");
+		TwoPartyMatchBook.OpenTrade buy1 = book.create(report("JPMB", '1', "JPMS", '2', "110", "5000"), jpmb, "SP",
+				"1000000302", "20260102");
+		book.park(sell);
+		TwoPartyMatchBook.ContraTake t = book.takeContra(buy1);
+		book.rememberFill(buy1, sell, "1000000999", t.fillQty);
+		assertEquals(0, new BigDecimal("5000").compareTo(sell.remainingQty));
+
+		book.restoreFillQty(sell, buy1);
+		assertEquals(0, new BigDecimal("10000").compareTo(sell.remainingQty));
+		assertTrue(buy1.fills.isEmpty());
 	}
 
 	private static TradeCaptureReport report(String exec, char execSide, String contra, char contraSide, String px,

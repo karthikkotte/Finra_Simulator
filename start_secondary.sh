@@ -1,7 +1,29 @@
 #!/bin/bash
 # Start TRACE FIX SIMULATOR (SECONDARY) from this script's directory.
-# Works when run on 192.168.1.14 after login:
+# On Linux (192.168.1.14):
 #   cd /home/wizcom/Documents/Python_programs/jpm/fix_Simulator && ./start_secondary.sh
+# On macOS: this script SSHs to 192.168.1.14 and starts there (local Apple /usr/bin/java
+# stub hangs forever; SMB jar/config IO is also unreliable for a local JVM).
+
+set -u
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+
+# macOS -> remote start (avoids Apple java stub hang + SMB).
+if [ "$(uname -s)" = "Darwin" ] && [ "${FIX_SIM_FORCE_LOCAL:-}" != "1" ]; then
+  REMOTE_HOST="${FIX_SIM_REMOTE_HOST:-192.168.1.14}"
+  REMOTE_USER="${FIX_SIM_REMOTE_USER:-wizcom}"
+  REMOTE_DIR="${FIX_SIM_REMOTE_DIR:-/home/wizcom/Documents/Python_programs/jpm/fix_Simulator}"
+  SSH_KEY="${FIX_SIM_SSH_KEY:-$HOME/.ssh/id_ed25519}"
+  SSH_OPTS=(-o BatchMode=yes -o IdentitiesOnly=yes -o ConnectTimeout=10)
+  if [ -f "$SSH_KEY" ]; then
+    SSH_OPTS+=(-i "$SSH_KEY")
+  fi
+  echo "Detected macOS — starting SECONDARY on ${REMOTE_USER}@${REMOTE_HOST}:${REMOTE_DIR}"
+  echo "(Set FIX_SIM_FORCE_LOCAL=1 to attempt a local start instead.)"
+  exec ssh "${SSH_OPTS[@]}" "${REMOTE_USER}@${REMOTE_HOST}" \
+    "cd '$REMOTE_DIR' && exec ./start_secondary.sh"
+fi
 
 echo "#####################################################################"
 echo
@@ -19,23 +41,32 @@ echo "****************************************"
 echo " Starting TRACE FIX SIMULATOR.........."
 echo "****************************************"
 
-set -u
-
-SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 cd "$SCRIPT_DIR"
 pwd
 
-# Prefer the server JDK used in UAT; fall back to JAVA_HOME / PATH java.
+# Prefer the server JDK used in UAT; then Homebrew OpenJDK on Mac; never Apple /usr/bin/java stub.
+JAVA_BIN=""
 if [ -x /opt/softwares/java/jdk-17.0.15/bin/java ]; then
   export JAVA_HOME=/opt/softwares/java/jdk-17.0.15
-elif [ -z "${JAVA_HOME:-}" ] || [ ! -x "${JAVA_HOME}/bin/java" ]; then
-  JAVA_BIN="$(command -v java 2>/dev/null || true)"
-  if [ -n "$JAVA_BIN" ]; then
+  JAVA_BIN="$JAVA_HOME/bin/java"
+elif [ -x /opt/homebrew/opt/openjdk@17/bin/java ]; then
+  export JAVA_HOME=/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home
+  [ -x "$JAVA_HOME/bin/java" ] || export JAVA_HOME=/opt/homebrew/opt/openjdk@17
+  JAVA_BIN=/opt/homebrew/opt/openjdk@17/bin/java
+elif [ -x /opt/homebrew/opt/openjdk/bin/java ]; then
+  JAVA_BIN=/opt/homebrew/opt/openjdk/bin/java
+  export JAVA_HOME="$(cd "$(dirname "$JAVA_BIN")/.." && pwd)"
+elif [ -n "${JAVA_HOME:-}" ] && [ -x "${JAVA_HOME}/bin/java" ]; then
+  JAVA_BIN="${JAVA_HOME}/bin/java"
+else
+  CAND="$(command -v java 2>/dev/null || true)"
+  # Reject macOS stub that blocks on "install JDK" dialog.
+  if [ -n "$CAND" ] && [ "$CAND" != "/usr/bin/java" ]; then
+    JAVA_BIN="$CAND"
     export JAVA_HOME="$(cd "$(dirname "$JAVA_BIN")/.." && pwd)"
   fi
 fi
 export PATH="${JAVA_HOME:+$JAVA_HOME/bin:}$PATH"
-JAVA_BIN="${JAVA_HOME:+$JAVA_HOME/bin/}java"
 
 APP_NAME="WizFixSim_Praditha_secondary"
 CONFIG="quickfixj-server-secondary.cfg"
@@ -48,15 +79,20 @@ fail() {
   exit 1
 }
 
-if ! command -v "$JAVA_BIN" >/dev/null 2>&1 && [ ! -x "$JAVA_BIN" ]; then
-  fail "Java not found. Expected /opt/softwares/java/jdk-17.0.15/bin/java or JAVA_HOME."
+if [ -z "$JAVA_BIN" ] || { [ ! -x "$JAVA_BIN" ] && ! command -v "$JAVA_BIN" >/dev/null 2>&1; }; then
+  fail "Java not found. Expected /opt/softwares/java/jdk-17.0.15/bin/java or Homebrew openjdk@17 (not /usr/bin/java)."
 fi
 echo "Using Java: $("$JAVA_BIN" -version 2>&1 | head -1)"
 
 # Keep root config in sync with the source-of-truth secondary cfg when present.
+# Use a short timeout-friendly copy; SMB can hang on a plain cp.
 SRC_CFG="src/main/resources/com/wizcom/fix/simulator/quickfixj-server-secondary.cfg"
 if [ -f "$SRC_CFG" ]; then
-  cp -f "$SRC_CFG" "./$CONFIG"
+  if command -v timeout >/dev/null 2>&1; then
+    timeout 15 cp -f "$SRC_CFG" "./$CONFIG" || echo "WARNING: timed out syncing $CONFIG from $SRC_CFG (using existing file if present)."
+  else
+    cp -f "$SRC_CFG" "./$CONFIG" || true
+  fi
 fi
 
 [ -f "./$CONFIG" ] || fail "Missing $CONFIG in $SCRIPT_DIR"
